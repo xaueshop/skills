@@ -36,7 +36,7 @@ import {
   ZeroAddress,
   isAddress,
 } from 'ethers';
-import { ROUTER_ABI, ERC20_ABI, ROUTER_STATUS, ROUTER_STATUS_CODES } from './lib/abi.js';
+import { ROUTER_ABI, ERC20_ABI, ROUTER_STATUS, ROUTER_STATUS_CODES, applySlippage, quoteForMint, quoteForRedeem } from './lib/abi.js';
 import { loadConfig, tokenSpec } from './lib/config.js';
 import { createProvider } from './lib/provider.js';
 import { createSigner } from './lib/signer.js';
@@ -277,16 +277,23 @@ async function cmdMint(args) {
   if (xautBal < amount) throw new Error(`Insufficient XAUT balance (have ${formatUnits(xautBal, decimals)}, need ${args.amount})`);
   if (allowance < amount) throw new Error(`Insufficient allowance (have ${formatUnits(allowance, decimals)}); run approve first`);
 
+  const xaueDecimals = ctx.cfg.tokens.XAUE.decimals;
+  const q = await quoteForMint(ctx.router, amount, decimals, xaueDecimals, ctx.provider);
+  const minXaueOut = q?.minXaueOut ?? 0n;
+
   const xaueBefore = await ctx.xaue.balanceOf(addr);
-  const tx = await ctx.router.mint(amount);
+  const tx = await ctx.router.mint(amount, minXaueOut);
   const receipt = await waitOk(tx, 'mint');
   const xaueAfter = await ctx.xaue.balanceOf(addr);
   const xaueDelta = xaueAfter - xaueBefore;
 
   emit({
-    address: addr,
-    xautAmount: formatUnits(amount, decimals),
-    xaueAmount: formatUnits(xaueDelta, ctx.cfg.tokens.XAUE.decimals),
+    address:      addr,
+    xautAmount:   formatUnits(amount, decimals),
+    xaueExpected: q ? formatUnits(q.xaueExpected, xaueDecimals) : null,
+    xaueMinOut:   formatUnits(minXaueOut, xaueDecimals),
+    xaueAmount:   formatUnits(xaueDelta, xaueDecimals),
+    slippageBps:  q ? 30 : null,
     ...receipt,
   });
 }
@@ -314,12 +321,14 @@ async function cmdRequestRedeem(args) {
   if (xaueBal < amount) throw new Error(`Insufficient XAUE balance (have ${formatUnits(xaueBal, decimals)}, need ${args.amount})`);
   if (allowance < amount) throw new Error(`Insufficient allowance; run approve first`);
 
-  const tx = await ctx.router.requestRedeem(amount);
-  // Wait for confirmation and parse event from the same receipt — no second RPC call.
+  const xautDecimals = ctx.cfg.tokens.XAUT.decimals;
+  const q = await quoteForRedeem(ctx.router, amount, xautDecimals, decimals, ctx.provider);
+  const minXautOut = q?.minXautOut ?? 0n;
+
+  const tx = await ctx.router.requestRedeem(amount, minXautOut);
   const rec = await tx.wait(1);
   if (!rec || rec.status !== 1) throw new Error(`requestRedeem: transaction reverted (${tx.hash})`);
 
-  // Parse RedemptionRequestedViaRouter(routerReqId, navReqId, user, xaueAmount)
   const iface = ctx.router.interface;
   let parsed = null;
   for (const log of rec.logs ?? []) {
@@ -328,19 +337,19 @@ async function cmdRequestRedeem(args) {
       if (d?.name === 'RedemptionRequestedViaRouter') { parsed = d.args; break; }
     } catch { /* foreign log; skip */ }
   }
-  // If the event was not found in the receipt, emit null and ask the user to
-  // run `list` to find their routerReqId. Do NOT fall back to nextRouterReqId-1
-  // because that value races with concurrent requestRedeem calls from other users.
 
   emit({
-    address: addr,
-    xaueAmount: formatUnits(amount, decimals),
-    routerReqId: parsed?.routerReqId ?? null,
+    address:      addr,
+    xaueAmount:   formatUnits(amount, decimals),
+    xautExpected: q ? formatUnits(q.xautExpected, xautDecimals) : null,
+    xautMinOut:   formatUnits(minXautOut, xautDecimals),
+    slippageBps:  q ? 30 : null,
+    routerReqId:  parsed?.routerReqId ?? null,
+    navReqId:     parsed?.navReqId ?? null,
     ...(parsed === null && { warning: 'routerReqId not found in logs — run `list` to locate your request' }),
-    navReqId: parsed?.navReqId ?? null,
-    txHash: tx.hash,
-    gasUsed: rec.gasUsed,
-    blockNumber: rec.blockNumber,
+    txHash:       tx.hash,
+    gasUsed:      rec.gasUsed,
+    blockNumber:  rec.blockNumber,
   });
 }
 
@@ -549,7 +558,6 @@ async function main() {
 main().catch((err) => {
   const payload = { error: err?.message || String(err) };
   if (err?.code) payload.code = err.code;
-  if (err?.info?.error?.message) payload.reason = err.info.error.message;
   process.stderr.write(JSON.stringify(payload) + '\n');
   process.exit(1);
 });
